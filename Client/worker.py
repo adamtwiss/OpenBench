@@ -975,7 +975,7 @@ def server_configure_match_runner(config, name, build_func):
 
         # Somehow we built runner but failed to find the binary
         if not utils.check_for_engine_binary(bin_path):
-            raise OpenBenchMatchRunnerBuildFailedException()
+            raise utils.OpenBenchMatchRunnerBuildFailedException()
 
         # Append .exe if needed, and then report the match runner version that was built
         binary  = utils.check_for_engine_binary(bin_path)
@@ -987,11 +987,31 @@ def server_configure_match_runner(config, name, build_func):
         out_path = os.path.join(os.getcwd(), os.path.basename(binary).replace(name, '%s-ob' % name))
         shutil.move(binary, out_path)
 
+def fastchess_build_jobs():
+
+    jobs = os.cpu_count() or 1
+
+    try: # Linux only; elsewhere fall back to the core count
+        with open('/proc/meminfo') as fin:
+            for line in fin:
+                if line.startswith('MemAvailable:'):
+                    avail_kb = int(line.split()[1])
+                    jobs = min(jobs, max(1, avail_kb // (2048 * 1024)))
+                    break
+    except (OSError, ValueError):
+        pass
+
+    return max(1, jobs)
+
 def build_fastchess_in_dir(config, runner_dir):
     print ('> Using C++ compiler %s...' % config.cxx_comp)
 
-    # Execute the build, using our C++ compiler, and record any output
-    make_cmd    = ['make', '-j', 'CXX=%s' % config.cxx_comp]
+    # Execute the build, using our C++ compiler, and record any output.
+    # Bound the parallelism: an unbounded `make -j` starts every compile at
+    # once, and at -O3 that gets cc1plus OOM-killed on small (8 GB, no swap)
+    # spot instances. Allow one job per core, and at most one per ~2 GB of
+    # available memory where we can read it.
+    make_cmd    = ['make', '-j%d' % fastchess_build_jobs(), 'CXX=%s' % config.cxx_comp]
     process     = subprocess.Popen(make_cmd, cwd=runner_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     comp_output = process.communicate()[0].decode('utf-8')
 
@@ -1000,7 +1020,7 @@ def build_fastchess_in_dir(config, runner_dir):
         print ('\nFailed to build fastchess\n\nCompiler Output:')
         for line in comp_output.split('\n'):
             print ('> %s' % (line))
-        raise OpenBenchMatchRunnerBuildFailedException()
+        raise utils.OpenBenchMatchRunnerBuildFailedException()
 
 def server_configure_worker(config):
 
