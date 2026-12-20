@@ -45,6 +45,11 @@ class OpenBenchBuildFailedException(Exception):
         self.logs    = logs
         super().__init__(self.message)
 
+class OpenBenchMatchRunnerBuildFailedException(Exception):
+    def __init__(self, message='Failed to build the match runner'):
+        self.message = message
+        super().__init__(self.message)
+
 class OpenBenchBadBenchException(Exception):
     def __init__(self, message):
         self.message = message
