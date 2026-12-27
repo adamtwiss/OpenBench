@@ -31,6 +31,7 @@ import re
 import requests
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,11 +62,15 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 50 # Client version to send to the Server
+CLIENT_VERSION   = 51 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
 REPORT_INTERVAL  = 30 # Seconds between reports to the Server
+
+MIN_FREE_DISK_MB = 1024 # Refuse to start a Workload with less free disk space than this
+MAX_LOG_FILE_MB  = 100  # Trim our log file, if stdout is one, once it is larger than this
+KEEP_LOG_FILE_MB = 10   # How much of the end of the log file survives being trimmed
 
 IS_WINDOWS = platform.system() == 'Windows' # Don't touch this
 IS_LINUX   = platform.system() != 'Windows' # Don't touch this
@@ -800,6 +805,69 @@ def cleanup_client():
         if file_age(os.path.join('Networks', file)) > SECONDS_PER_WEEK:
             os.remove(os.path.join('Networks', file))
 
+def trim_log_file():
+
+    # Launchers send our output to a file that nothing rotates. Where /tmp lives
+    # in memory, that file eats the RAM as well. Only safe when appending, since
+    # otherwise the next write would land at the old offset, not at the new end
+
+    try:
+        import fcntl
+
+        info = os.fstat(1)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < MAX_LOG_FILE_MB * 1024 ** 2:
+            return
+
+        if not fcntl.fcntl(1, fcntl.F_GETFL) & os.O_APPEND:
+            return
+
+        sys.stdout.flush()
+
+        with open('/proc/self/fd/1', 'rb') as fin:
+            fin.seek(-KEEP_LOG_FILE_MB * 1024 ** 2, os.SEEK_END)
+            tail = fin.read()
+
+        os.ftruncate(1, 0)
+        with open('/proc/self/fd/1', 'ab') as fout:
+            fout.write(tail)
+
+        print ('\n[NOTE] Trimmed the log file, which was %d MB' % (info.st_size // 1024 ** 2))
+
+    except (ImportError, OSError):
+        pass # Windows, or an OS without /proc
+
+def low_disk_space():
+
+    # Workloads write to our own directory, and build engines in the temp directory
+    for path in [os.getcwd(), tempfile.gettempdir()]:
+        free_mb = shutil.disk_usage(path).free // 1024 ** 2
+        if free_mb < MIN_FREE_DISK_MB:
+            return 'Low Disk Space: %d MB free on %s, need %d MB' % (free_mb, path, MIN_FREE_DISK_MB)
+
+def machine_resources():
+
+    # Attached to errors which are more likely the fault of the Machine than the engine
+    memory = psutil.virtual_memory()
+    lines  = ['Memory: %d MB available of %d MB' % (memory.available // 1024 ** 2, memory.total // 1024 ** 2)]
+
+    for path in [os.getcwd(), tempfile.gettempdir()]:
+        usage = shutil.disk_usage(path)
+        lines.append('Disk: %d MB free of %d MB on %s' % (usage.free // 1024 ** 2, usage.total // 1024 ** 2, path))
+
+    return '\n'.join(lines)
+
+def wait_for_disk_space(config, error):
+
+    # Tell the Server once, using the Workload that we are declining, and then sit
+    # idle until something frees up space. cleanup_client() will do so eventually
+
+    print ('\n[ERROR] %s' % (error))
+    ServerReporter.report_engine_error(config, error, machine_resources())
+
+    while low_disk_space() and not os.path.isfile('openbench.exit'):
+        time.sleep(TIMEOUT_ERROR)
+        cleanup_client()
+
 def validate_syzygy_exists(config, K):
 
     letters = ['', 'Q', 'R', 'B', 'N', 'P']
@@ -1264,6 +1332,16 @@ def safe_run_benchmarks(config, branch, engine):
         print('\nRunning %dx Benchmarks for %s' % (config.threads, name))
         speed, nodes = bench.run_benchmark(binary, config.threads, 1, expected)
 
+    # No bench at all. Do not stop the test for everyone, as this Machine is the
+    # likely culprit. Skip the test, and do not trust this binary ever again
+
+    except utils.OpenBenchBenchCrashedException as error:
+        config.blacklist.append(config.workload['test']['id'])
+        if os.path.isfile(binary): os.remove(binary)
+        ServerReporter.report_engine_error(config, error.message, '%s\n\n%s' % (error.logs, machine_resources()))
+        raise
+
+    # The wrong bench is a mistake in the test itself, which the Server will stop
     except utils.OpenBenchBadBenchException as error:
         ServerReporter.report_bad_bench(config, error.message)
         raise
@@ -1428,12 +1506,16 @@ def run_openbench_worker(client_args):
         try:
             # Cleanup on each workload request
             cleanup_client()
+            trim_log_file()
 
             # Keep asking for a workload until we get a response
             try_forever(server_request_workload, [config], connection_error)
 
+            # Never start a workload that we do not have the disk space for
+            if config.workload and (error := low_disk_space()): wait_for_disk_space(config, error)
+
             # Complete the workload if there was work to be done
-            if config.workload: complete_workload(config)
+            elif config.workload: complete_workload(config)
 
             # Otherwise --fleet workers will exit when there is no work
             elif config.fleet: time.sleep(TIMEOUT_ERROR); sys.exit()

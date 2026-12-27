@@ -55,6 +55,15 @@ class OpenBenchBadBenchException(Exception):
         self.message = message
         super().__init__(self.message)
 
+class OpenBenchBenchCrashedException(OpenBenchBadBenchException):
+
+    # The engine never reported a bench, as opposed to reporting a wrong one.
+    # This says more about the Machine than it does about the engine
+
+    def __init__(self, message, logs):
+        self.logs = logs
+        super().__init__(message)
+
 class OpenBenchCorruptedNetworkException(Exception):
     def __init__(self, message):
         self.message = message
