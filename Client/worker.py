@@ -62,13 +62,14 @@ from client import try_forever
 
 ## Basic configuration of the Client. These timeouts can be changed at will
 
-CLIENT_VERSION   = 51 # Client version to send to the Server
+CLIENT_VERSION   = 52 # Client version to send to the Server
 TIMEOUT_HTTP     = 30 # Timeout in seconds for HTTP requests
 TIMEOUT_ERROR    = 60 # Timeout in seconds when any errors are thrown
 TIMEOUT_WORKLOAD = 60 # Timeout in seconds between workload requests
 REPORT_INTERVAL  = 30 # Seconds between reports to the Server
 
-MIN_FREE_DISK_MB = 1024 # Refuse to start a Workload with less free disk space than this
+LOW_DISK_MB      = 1024 # Delete our oldest files, until at least this much disk space is free
+MIN_FREE_DISK_MB = 512  # Refuse to start a Workload with less free disk space than this
 MAX_LOG_FILE_MB  = 100  # Trim our log file, if stdout is one, once it is larger than this
 KEEP_LOG_FILE_MB = 10   # How much of the end of the log file survives being trimmed
 
@@ -102,6 +103,7 @@ class Configuration:
         self.secret_token   = 'None'
         self.syzygy_max     = 2
         self.blacklist      = []
+        self.reported_low_disk = False
 
         self.process_args(args)   # Rest of the command line settings
         self.check_requirements() # Checks for Make, and g++ or clang++
@@ -805,6 +807,16 @@ def cleanup_client():
         if file_age(os.path.join('Networks', file)) > SECONDS_PER_WEEK:
             os.remove(os.path.join('Networks', file))
 
+    # Machines with small disks can fill up in less than a day. Nothing is running
+    # at this point, and Engines and Networks are fetched again whenever needed
+
+    files = [os.path.join(x, file) for x in ['PGNs', 'Engines', 'Networks'] for file in os.listdir(x)]
+    for file in sorted(files, key=os.path.getmtime):
+        if shutil.disk_usage(os.getcwd()).free >= LOW_DISK_MB * 1024 ** 2:
+            break
+        print ('[NOTE] Low on disk space. Deleting %s' % (file))
+        os.remove(file)
+
 def trim_log_file():
 
     # Launchers send our output to a file that nothing rotates. Where /tmp lives
@@ -856,17 +868,18 @@ def machine_resources():
 
     return '\n'.join(lines)
 
-def wait_for_disk_space(config, error):
+def decline_workload(config, error):
 
-    # Tell the Server once, using the Workload that we are declining, and then sit
-    # idle until something frees up space. cleanup_client() will do so eventually
+    # Tell the Server why, but only once, using the Workload that we are declining.
+    # The next request for a Workload will clean up, and so may resolve the issue
 
     print ('\n[ERROR] %s' % (error))
-    ServerReporter.report_engine_error(config, error, machine_resources())
 
-    while low_disk_space() and not os.path.isfile('openbench.exit'):
-        time.sleep(TIMEOUT_ERROR)
-        cleanup_client()
+    if not config.reported_low_disk:
+        ServerReporter.report_engine_error(config, error, machine_resources())
+        config.reported_low_disk = True
+
+    time.sleep(TIMEOUT_ERROR)
 
 def validate_syzygy_exists(config, K):
 
@@ -1512,7 +1525,7 @@ def run_openbench_worker(client_args):
             try_forever(server_request_workload, [config], connection_error)
 
             # Never start a workload that we do not have the disk space for
-            if config.workload and (error := low_disk_space()): wait_for_disk_space(config, error)
+            if config.workload and (error := low_disk_space()): decline_workload(config, error)
 
             # Complete the workload if there was work to be done
             elif config.workload: complete_workload(config)
