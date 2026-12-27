@@ -25,7 +25,9 @@
 #   - sets     : Number of times to repeat this experiment
 #   - expected : None, or an expected value, which if not matched raises Exceptions
 #
-# run_benchmark() may raise utils.OpenBenchBadBenchException.
+# run_benchmark() may raise utils.OpenBenchBadBenchException, when the engine
+# reports the wrong bench, or its more specific utils.OpenBenchBenchCrashedException
+# when the engine crashes, hangs, or otherwise fails to report a bench at all.
 # An associated error message, including the binary name, is included
 
 import multiprocessing
@@ -40,6 +42,7 @@ import sys
 import utils
 
 MAX_BENCH_TIME_SECONDS = 60
+MAX_BENCH_OUTPUT_CHARS = 500 # Kept from each failed bench, to explain what happened
 
 def parse_stream_output(stream):
 
@@ -71,13 +74,14 @@ def single_core_bench(binary, outqueue):
     cmd = ['./%s' % (binary), 'bench']
 
     try: # Launch the bench and wait for results
-        stdout, stderr = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        ).communicate()
-        outqueue.put(parse_stream_output(stdout))
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        stdout, stderr = process.communicate()
+        tail = stdout.decode('utf-8', 'replace')[-MAX_BENCH_OUTPUT_CHARS:]
+        details = 'Exit code %s. Output ends with:\n%s' % (process.returncode, tail)
+        outqueue.put((*parse_stream_output(stdout), details))
 
-    except: # Signal an error with (None, None)
-        outqueue.put((None, None))
+    except Exception as error: # Signal an error with (None, None)
+        outqueue.put((None, None, repr(error)))
 
 def multi_core_bench(binary, threads):
 
@@ -97,7 +101,9 @@ def multi_core_bench(binary, threads):
 
     except queue.Empty: # Force kill the engine, thus causing the processes to finish
         utils.kill_process_by_name(binary)
-        raise utils.OpenBenchBadBenchException('[%s] Bench Exceeded Max Duration' % (binary))
+        raise utils.OpenBenchBenchCrashedException(
+            '[%s] Bench Exceeded Max Duration' % (os.path.basename(binary)),
+            'No result within %d seconds' % (MAX_BENCH_TIME_SECONDS))
 
     finally: # Join everything to avoid zombie processes
         for process in processes:
@@ -107,13 +113,15 @@ def run_benchmark(binary, threads, sets, expected=None):
 
     engine = os.path.basename(binary)
 
-    benches, speeds = [], []
+    benches, speeds, failures = [], [], []
     for ii in range(sets):
-        for bench, speed in multi_core_bench(binary, threads):
+        for bench, speed, details in multi_core_bench(binary, threads):
             benches.append(bench); speeds.append(speed)
+            if bench is None or speed is None: failures.append(details)
 
-    if None in benches or None in speeds:
-        raise utils.OpenBenchBadBenchException('[%s] Failed to Execute Benchmark' % (engine))
+    if failures:
+        logs = '%d of %d benches failed. The first one:\n%s' % (len(failures), len(benches), failures[0])
+        raise utils.OpenBenchBenchCrashedException('[%s] Failed to Execute Benchmark' % (engine), logs)
 
     if len(set(benches)) != 1:
         raise utils.OpenBenchBadBenchException('[%s] Non-Deterministic Benches' % (engine))
